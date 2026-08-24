@@ -1,0 +1,290 @@
+// Healthcare Appointment & Follow-up Manager — Database Schema
+// Provider: PostgreSQL (recommended for prod: Neon / Supabase / Railway / Render Postgres)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// ENUMS
+// ---------------------------------------------------------------------------
+
+enum Role {
+  PATIENT
+  DOCTOR
+  ADMIN
+}
+
+enum AppointmentStatus {
+  HELD // slot reserved, patient still filling symptom form / not yet confirmed
+  CONFIRMED // symptoms submitted (or skipped) and booking confirmed
+  CANCELLED // cancelled by patient, doctor, or due to doctor leave
+  COMPLETED // visit happened, post-visit note submitted
+  EXPIRED // hold expired before confirmation, slot released
+  NO_SHOW
+}
+
+enum UrgencyLevel {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum LlmStatus {
+  SUCCESS
+  FALLBACK // LLM failed after retries; rule-based fallback used instead
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  RETRYING
+  FAILED // permanently failed after max attempts
+}
+
+enum NotificationType {
+  BOOKING_CONFIRMATION
+  APPOINTMENT_REMINDER
+  CANCELLATION
+  LEAVE_CANCELLATION
+  MEDICATION_REMINDER
+  POST_VISIT_SUMMARY
+  RESCHEDULE
+}
+
+enum CalendarSyncStatus {
+  PENDING
+  SYNCED
+  FAILED
+  SKIPPED_NOT_CONNECTED
+}
+
+// ---------------------------------------------------------------------------
+// USERS & PROFILES
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String
+  role         Role
+  name         String
+  phone        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  doctorProfile   DoctorProfile?
+  patientProfile  PatientProfile?
+  googleOAuthToken GoogleOAuthToken?
+
+  patientAppointments Appointment[] @relation("PatientAppointments")
+  doctorAppointments  Appointment[] @relation("DoctorAppointments")
+
+  calendarEvents CalendarEvent[]
+
+  @@index([role])
+}
+
+model PatientProfile {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dob       DateTime?
+  gender    String?
+  address   String?
+  createdAt DateTime @default(now())
+}
+
+model DoctorProfile {
+  id               String   @id @default(uuid())
+  userId           String   @unique
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  specialization   String
+  bio              String?
+  consultationFee  Int?     // in smallest currency unit
+  slotDurationMins Int      @default(15)
+  isActive         Boolean  @default(true)
+  createdAt        DateTime @default(now())
+
+  workingHours DoctorWorkingHours[]
+  leaves       DoctorLeave[]
+
+  @@index([specialization])
+}
+
+// Recurring weekly availability, e.g. Mon 09:00-13:00
+model DoctorWorkingHours {
+  id        String        @id @default(uuid())
+  doctorId  String
+  doctor    DoctorProfile @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  dayOfWeek Int           // 0 = Sunday ... 6 = Saturday
+  startTime String        // "09:00" (24h, doctor's local clinic time)
+  endTime   String        // "13:00"
+
+  @@index([doctorId, dayOfWeek])
+}
+
+// A specific date the doctor is unavailable (holiday, leave, conference, etc.)
+model DoctorLeave {
+  id        String        @id @default(uuid())
+  doctorId  String
+  doctor    DoctorProfile @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  date      DateTime      @db.Date
+  reason    String?
+  createdAt DateTime      @default(now())
+
+  @@unique([doctorId, date])
+}
+
+// ---------------------------------------------------------------------------
+// SLOT LOCKING — the core of double-booking prevention (see SYSTEM_DESIGN.md)
+// One row per (doctor, exact slot start) that is currently held or confirmed.
+// The DB-level unique constraint is what actually prevents two concurrent
+// requests from both succeeding, regardless of app-level race conditions.
+// ---------------------------------------------------------------------------
+model SlotLock {
+  id            String      @id @default(uuid())
+  doctorId      String // DoctorProfile.id (NOT the doctor's User.id — see note on Appointment.doctorId below)
+  slotStart     DateTime
+  appointmentId String      @unique
+  appointment   Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  createdAt     DateTime    @default(now())
+
+  @@unique([doctorId, slotStart]) // <- atomic double-booking guard
+}
+
+model Appointment {
+  id          String            @id @default(uuid())
+  patientId   String
+  patient     User              @relation("PatientAppointments", fields: [patientId], references: [id])
+  doctorId    String // NOTE: this is the doctor's User.id (for auth/ownership + email/calendar).
+  doctor      User              @relation("DoctorAppointments", fields: [doctorId], references: [id])
+  // Contrast with SlotLock.doctorId / DoctorLeave.doctorId, which store DoctorProfile.id
+  // (the id patients see from GET /api/doctors and use to fetch availability).
+  slotStart   DateTime
+  slotEnd     DateTime
+  status      AppointmentStatus @default(HELD)
+  holdExpiresAt DateTime?       // only set while status = HELD
+  cancelReason  String?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  slotLock        SlotLock?
+  symptomSubmission SymptomSubmission?
+  visitNote         VisitNote?
+  medicationReminders MedicationReminder[]
+  calendarEvents      CalendarEvent[]
+  notifications       NotificationLog[]
+
+  @@index([doctorId, slotStart])
+  @@index([patientId])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// LLM-GENERATED CONTENT
+// ---------------------------------------------------------------------------
+
+model SymptomSubmission {
+  id                String       @id @default(uuid())
+  appointmentId     String       @unique
+  appointment       Appointment  @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  symptomsText      String
+  urgencyLevel      UrgencyLevel @default(MEDIUM)
+  chiefComplaint    String?
+  suggestedQuestions Json?       // string[]
+  rawLlmResponse    String?
+  llmStatus         LlmStatus    @default(SUCCESS)
+  createdAt         DateTime     @default(now())
+}
+
+model VisitNote {
+  id                    String      @id @default(uuid())
+  appointmentId         String      @unique
+  appointment           Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  doctorNotes           String
+  prescriptionStructured Json       // [{ medicine, dosage, frequency, durationDays }]
+  patientSummary        String?     // LLM-generated patient-friendly summary
+  followUpSteps          String?
+  rawLlmResponse         String?
+  llmStatus              LlmStatus  @default(SUCCESS)
+  createdAt               DateTime  @default(now())
+}
+
+model MedicationReminder {
+  id             String      @id @default(uuid())
+  appointmentId  String
+  appointment    Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  patientId      String
+  medicineName   String
+  dosage         String
+  frequencyLabel String      // human label e.g. "Twice daily"
+  scheduledTimes Json        // string[] of "HH:mm", e.g. ["09:00","21:00"]
+  startDate      DateTime    @db.Date
+  endDate        DateTime    @db.Date
+  lastSentDate   DateTime?   @db.Date // date component of last successful send, prevents dup sends same day
+  lastSentSlot   String?     // which "HH:mm" slot was last sent, prevents dup sends same slot
+  active         Boolean     @default(true)
+  createdAt      DateTime    @default(now())
+
+  @@index([active, startDate, endDate])
+}
+
+// ---------------------------------------------------------------------------
+// NOTIFICATIONS (email) — DB-backed queue with retry/backoff
+// ---------------------------------------------------------------------------
+
+model NotificationLog {
+  id              String              @id @default(uuid())
+  appointmentId   String?
+  appointment     Appointment?        @relation(fields: [appointmentId], references: [id], onDelete: SetNull)
+  toEmail         String
+  type            NotificationType
+  subject         String
+  bodyHtml        String
+  status          NotificationStatus  @default(PENDING)
+  attempts        Int                 @default(0)
+  maxAttempts     Int                 @default(5)
+  lastAttemptAt   DateTime?
+  nextAttemptAt   DateTime            @default(now())
+  lastError       String?
+  createdAt       DateTime            @default(now())
+
+  @@index([status, nextAttemptAt])
+}
+
+// ---------------------------------------------------------------------------
+// GOOGLE CALENDAR
+// ---------------------------------------------------------------------------
+
+model GoogleOAuthToken {
+  id           String   @id @default(uuid())
+  userId       String   @unique
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken  String
+  refreshToken String
+  scope        String?
+  expiryDate   DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model CalendarEvent {
+  id            String             @id @default(uuid())
+  appointmentId String
+  appointment   Appointment        @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  userId        String             // whose calendar this event lives in (patient or doctor)
+  user          User               @relation(fields: [userId], references: [id])
+  googleEventId String?
+  status        CalendarSyncStatus @default(PENDING)
+  lastError     String?
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  @@unique([appointmentId, userId])
+}

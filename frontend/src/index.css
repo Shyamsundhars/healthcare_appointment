@@ -1,0 +1,64 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    @apply bg-canvas text-ink font-body;
+  }
+  h1, h2, h3 {
+    @apply font-display;
+  }
+  :focus-visible {
+    outline: 2px solid theme('colors.primary.600');
+    outline-offset: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+    }
+  }
+}
+
+@layer components {
+  .card {
+    @apply bg-card border border-line rounded-xl2 shadow-soft;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+  .btn-primary {
+    @apply btn bg-primary-600 text-white hover:bg-primary-700;
+  }
+  .btn-secondary {
+    @apply btn bg-primary-50 text-primary-800 hover:bg-primary-100;
+  }
+  .btn-danger {
+    @apply btn bg-urgency-highBg text-urgency-high hover:brightness-95;
+  }
+  .btn-ghost {
+    @apply btn bg-transparent text-muted hover:bg-primary-50 hover:text-primary-800;
+  }
+  .input {
+    @apply w-full rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink placeholder:text-muted/70 focus:border-primary-500 focus:ring-1 focus:ring-primary-500 outline-none;
+  }
+  .label {
+    @apply mb-1 block text-sm font-medium text-ink;
+  }
+}
+
+/* Signature element: a single hand-drawn heartbeat line used sparingly as a
+   section divider. Draws once on load; respects reduced-motion via the rule
+   above (which neutralizes the animation duration globally). */
+.pulse-draw {
+  stroke-dasharray: 340;
+  stroke-dashoffset: 340;
+  animation: pulse-draw-in 1.1s ease-out forwards;
+}
+@keyframes pulse-draw-in {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
